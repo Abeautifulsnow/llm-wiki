@@ -76,6 +76,12 @@ export interface JobRecord {
   failure_code: string | null;
   retryable: boolean;
   error: string | null;
+  /** The request that CREATED the job (a reading request carries its own id
+   * in the response envelope). `null` on rows written before the field. */
+  request_id?: string | null;
+  /** Live counters for non-build jobs (embed): `{"total", "covered_before",
+   * "embedded"}`, mirrored while RUNNING. `null`/absent for build jobs. */
+  progress?: { total?: number; covered_before?: number; embedded?: number } | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -253,7 +259,37 @@ export interface PagesResponse {
 export interface BuildAccepted {
   job_id: string;
   status: "queued";
+  /** Present on current servers; optional so older servers stay usable. */
+  protocol_version?: number;
+  request_id?: string;
 }
+
+/**
+ * `200` response when the same `Idempotency-Key` replays an already-accepted
+ * build (PRD §30).
+ *
+ * The server repeats `job_id` at the top level (additive) so a client that
+ * only knows the accept shape can still follow the job. There is deliberately
+ * no top-level `status`: the replayed job may already be terminal, so read
+ * `job.status` (the live record) instead.
+ */
+export interface BuildReplay {
+  job_id: string;
+  replayed: true;
+  job: JobRecord;
+  /** Present on current servers; optional so older servers stay usable. */
+  protocol_version?: number;
+  request_id?: string;
+}
+
+/**
+ * Either shape `POST /v1/build` can answer with: a fresh `202` accept or a
+ * `200` idempotent replay.
+ *
+ * `job_id` is present in both, which is the field a retrying caller needs;
+ * reading `status` requires narrowing (it exists only on the accept shape).
+ */
+export type BuildResponse = BuildAccepted | BuildReplay;
 
 /** Optional per-request retrieval overrides (additive, protocol v1). */
 export interface SearchOptions {
@@ -285,7 +321,7 @@ export interface KnowledgeProvider {
   insights(limit?: number, cursor?: string): Promise<InsightsResponse>;
   pages(limit?: number, cursor?: string): Promise<PagesResponse>;
   page(idOrSlug: string): Promise<Record<string, unknown>>;
-  build(sourceId?: string, idempotencyKey?: string): Promise<BuildAccepted>;
+  build(sourceId?: string, idempotencyKey?: string): Promise<BuildResponse>;
   job(jobId: string): Promise<JobRecord>;
   cancelJob(jobId: string): Promise<{ job_id: string; status: string }>;
 }
@@ -382,8 +418,8 @@ export class LlmWikiClient implements KnowledgeProvider {
     return this.get<Record<string, unknown>>(`/v1/pages/${encodeURIComponent(idOrSlug)}`);
   }
 
-  async build(sourceId = "default", idempotencyKey?: string): Promise<BuildAccepted> {
-    return this.post<BuildAccepted>(
+  async build(sourceId = "default", idempotencyKey?: string): Promise<BuildResponse> {
+    return this.post<BuildResponse>(
       "/v1/build",
       { source_id: sourceId },
       idempotencyKey ? { "idempotency-key": idempotencyKey } : undefined,

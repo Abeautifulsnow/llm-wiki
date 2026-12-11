@@ -184,6 +184,14 @@ async fn idempotency_key_replays_the_same_job() {
     assert_eq!(first_status, StatusCode::ACCEPTED, "{first_body}");
     let first: serde_json::Value = serde_json::from_str(&first_body).unwrap();
     let job_id = first["job_id"].as_str().unwrap().to_owned();
+    // Every JSON response carries the protocol version and a traceable id.
+    assert_eq!(first["protocol_version"], 1, "{first_body}");
+    assert!(
+        first["request_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "{first_body}"
+    );
 
     // Wait for the job to terminalize, then replay the same key.
     let conn_path = workspace.join(".llm-wiki").join("state.db");
@@ -207,7 +215,93 @@ async fn idempotency_key_replays_the_same_job() {
     assert_eq!(replay_status, StatusCode::OK, "{replay_body}");
     let replay: serde_json::Value = serde_json::from_str(&replay_body).unwrap();
     assert_eq!(replay["replayed"], true, "{replay_body}");
+    // The top-level job_id is the SDK-facing contract: an accept-shaped
+    // client reads `ack.job_id` and must not get `undefined` on a replay.
+    assert_eq!(replay["job_id"], job_id.as_str(), "{replay_body}");
     assert_eq!(replay["job"]["job_id"], job_id.as_str(), "{replay_body}");
+    assert_eq!(
+        replay["job"]["request_id"].as_str(),
+        first["request_id"].as_str(),
+        "the job remembers the request that created it: {replay_body}"
+    );
+    assert_eq!(replay["protocol_version"], 1, "{replay_body}");
+    assert!(
+        replay["request_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "{replay_body}"
+    );
+}
+
+/// §30 under concurrency: two simultaneous requests with the SAME key settle
+/// on one job — one 202 accept, one 200 replay — never a 500 from the unique
+/// index and never a 409 against the caller's own in-flight work.
+#[tokio::test]
+async fn concurrent_same_key_requests_settle_on_one_job() {
+    let workspace = fixture_workspace("idempotency-race");
+    let provider = Arc::new(FakeLlmProvider::fixed("fake-server", "not json at all"));
+    let state = state_with_provider(workspace.clone(), provider);
+    // The real server opens (and migrates) the state DB at boot before any
+    // request lands; do the same so this test races the idempotent insert,
+    // not two concurrent first-open migrations.
+    open(&state.db_path()).unwrap();
+    let app = build_router(state);
+
+    let (first, second) = tokio::join!(
+        post(app.clone(), "/v1/build", "{}", Some("race-key-1")),
+        post(app.clone(), "/v1/build", "{}", Some("race-key-1")),
+    );
+
+    let mut statuses = [first.0, second.0];
+    statuses.sort_by_key(|status| status.as_u16());
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::ACCEPTED],
+        "first={} second={}",
+        first.1,
+        second.1
+    );
+
+    let accepted: serde_json::Value = serde_json::from_str(if first.0 == StatusCode::ACCEPTED {
+        &first.1
+    } else {
+        &second.1
+    })
+    .unwrap();
+    let replayed: serde_json::Value = serde_json::from_str(if first.0 == StatusCode::OK {
+        &first.1
+    } else {
+        &second.1
+    })
+    .unwrap();
+    let job_id = accepted["job_id"].as_str().expect("accept carries job_id");
+    assert_eq!(accepted["protocol_version"], 1);
+    assert_eq!(replayed["protocol_version"], 1);
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(
+        replayed["job_id"].as_str(),
+        Some(job_id),
+        "the replay carries the same top-level job_id"
+    );
+    assert!(
+        matches!(
+            replayed["job"]["status"].as_str(),
+            Some("QUEUED" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED")
+        ),
+        "the replayed job record is visible: {}",
+        replayed["job"]["status"]
+    );
+
+    // One key → exactly one job row (the loser wrote nothing).
+    let conn = open(&workspace.join(".llm-wiki").join("state.db")).unwrap();
+    let rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM server_jobs WHERE idempotency_key = ?1",
+            ["race-key-1"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 1, "a concurrent retry must not create a second row");
 }
 
 #[tokio::test]

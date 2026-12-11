@@ -85,9 +85,56 @@ const RECORD_COLUMNS: &str = "job_id, kind, status, phase, build_id, failure_cod
 
 /// Inserts a QUEUED job row.
 pub fn insert_job(conn: &Connection, record: &ServerJobRecord) -> Result<()> {
+    insert_job_row(conn, record, false)?;
+    Ok(())
+}
+
+/// Inserts a QUEUED job unless its idempotency key is already taken, in
+/// which case the existing row is returned for replay.
+///
+/// The check and the insert are ONE statement (upsert against the partial
+/// unique index from 0012): two concurrent requests with the same key can no
+/// longer both pass a read-then-insert pre-check and have the loser die on
+/// the unique index — which surfaced as a scrubbed 500 `storage_error`, not
+/// as the replay §30 promises.
+pub fn insert_job_idempotent(
+    conn: &Connection,
+    record: &ServerJobRecord,
+) -> Result<Option<ServerJobRecord>> {
+    let written = insert_job_row(conn, record, true)?;
+    if written > 0 {
+        return Ok(None);
+    }
+    // A NULL key can never conflict, so a written == 0 implies a key is set.
+    let key = record
+        .idempotency_key
+        .as_deref()
+        .ok_or_else(|| WikiError::Storage("server_jobs: conflict on a NULL key".into()))?;
+    match get_job_by_idempotency_key(conn, key)? {
+        Some(existing) => Ok(Some(existing)),
+        // Only reachable if another writer removed the winning row between the
+        // upsert and this read: report it instead of pretending we won.
+        None => Err(WikiError::Storage(format!(
+            "server_jobs: idempotency key {key} vanished during insert"
+        ))),
+    }
+}
+
+/// Shared INSERT body. `ignore_key_conflict` swaps in the upsert arm that
+/// matches the partial unique index `idx_server_jobs_idempotency`.
+fn insert_job_row(
+    conn: &Connection,
+    record: &ServerJobRecord,
+    ignore_key_conflict: bool,
+) -> Result<usize> {
+    let on_conflict = if ignore_key_conflict {
+        " ON CONFLICT(idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING"
+    } else {
+        ""
+    };
     conn.execute(
         format!(
-            "INSERT INTO server_jobs ({RECORD_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+            "INSERT INTO server_jobs ({RECORD_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14){on_conflict}"
         )
         .as_str(),
         params![
@@ -107,8 +154,7 @@ pub fn insert_job(conn: &Connection, record: &ServerJobRecord) -> Result<()> {
             record.finished_at,
         ],
     )
-    .map_err(db)?;
-    Ok(())
+    .map_err(db)
 }
 
 /// One job by id.
@@ -276,6 +322,29 @@ pub fn finish_job(
     Ok(changed > 0)
 }
 
+/// Terminalizes a job that never got the build slot AND releases its
+/// idempotency key in the same statement.
+///
+/// Releasing matters: the 409 tells the client to retry with the same key
+/// (§30). A row that kept the key would make that retry replay a CANCELLED
+/// job forever instead of starting the build the client asked for.
+pub fn cancel_superseded_job(conn: &Connection, job_id: &JobId, reason: &str) -> Result<bool> {
+    let changed = conn
+        .execute(
+            "UPDATE server_jobs SET status = 'CANCELLED', failure_code = ?2, retryable = 1, \
+             error = ?3, finished_at = ?4, idempotency_key = NULL \
+             WHERE job_id = ?1 AND status = 'QUEUED'",
+            params![
+                job_id.as_str(),
+                FAILURE_CANCELLED,
+                reason,
+                chrono::Utc::now().to_rfc3339()
+            ],
+        )
+        .map_err(db)?;
+    Ok(changed > 0)
+}
+
 /// Startup recovery (§31): every QUEUED/RUNNING job becomes INTERRUPTED with
 /// `failure_code = server_restart`. Returns how many rows were recovered.
 pub fn mark_stale_jobs_interrupted(conn: &Connection) -> Result<u64> {
@@ -371,6 +440,89 @@ mod tests {
         assert!(get_job(&conn, &JobId::from_validated("job_MISSING"))
             .unwrap()
             .is_none());
+    }
+
+    /// §30 concurrency: a taken key returns the winner's row instead of
+    /// failing on the unique index (the pre-PR behavior was a scrubbed 500).
+    #[test]
+    fn idempotent_insert_returns_the_existing_row_instead_of_failing() {
+        let conn = open_in_memory().unwrap();
+        let first = queued("job_A", Some("idem-1".into()));
+        assert!(insert_job_idempotent(&conn, &first).unwrap().is_none());
+
+        let second = queued("job_B", Some("idem-1".into()));
+        let existing = insert_job_idempotent(&conn, &second)
+            .unwrap()
+            .expect("key taken → replay");
+        assert_eq!(existing.job_id.as_str(), "job_A");
+        assert!(
+            get_job(&conn, &JobId::from_validated("job_B"))
+                .unwrap()
+                .is_none(),
+            "the losing insert must write nothing"
+        );
+
+        // NULL keys never conflict: each insert lands.
+        assert!(insert_job_idempotent(&conn, &queued("job_C", None))
+            .unwrap()
+            .is_none());
+        assert!(insert_job_idempotent(&conn, &queued("job_D", None))
+            .unwrap()
+            .is_none());
+        assert!(get_job(&conn, &JobId::from_validated("job_D"))
+            .unwrap()
+            .is_some());
+    }
+
+    /// The 409 hint "retry with the same key" is only true if the superseded
+    /// row gives the key back: otherwise the retry replays a CANCELLED job.
+    #[test]
+    fn superseded_job_releases_its_key_so_a_retry_starts_a_fresh_job() {
+        let conn = open_in_memory().unwrap();
+        insert_job_idempotent(&conn, &queued("job_A", Some("retry-me".into()))).unwrap();
+
+        assert!(cancel_superseded_job(
+            &conn,
+            &JobId::from_validated("job_A"),
+            "superseded by a concurrently started build",
+        )
+        .unwrap());
+        let cancelled = get_job(&conn, &JobId::from_validated("job_A"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled.status, "CANCELLED");
+        assert_eq!(cancelled.idempotency_key, None, "the key must be released");
+        assert!(get_job_by_idempotency_key(&conn, "retry-me")
+            .unwrap()
+            .is_none());
+
+        // The retry creates a fresh job rather than replaying CANCELLED.
+        assert!(
+            insert_job_idempotent(&conn, &queued("job_B", Some("retry-me".into())))
+                .unwrap()
+                .is_none(),
+            "the released key must be free"
+        );
+        assert_eq!(
+            get_job_by_idempotency_key(&conn, "retry-me")
+                .unwrap()
+                .unwrap()
+                .job_id
+                .as_str(),
+            "job_B"
+        );
+
+        // Only QUEUED rows are released; a RUNNING job keeps its key.
+        assert!(set_job_running(&conn, &JobId::from_validated("job_B")).unwrap());
+        assert!(!cancel_superseded_job(&conn, &JobId::from_validated("job_B"), "again").unwrap());
+        assert_eq!(
+            get_job(&conn, &JobId::from_validated("job_B"))
+                .unwrap()
+                .unwrap()
+                .idempotency_key
+                .as_deref(),
+            Some("retry-me")
+        );
     }
 
     #[test]

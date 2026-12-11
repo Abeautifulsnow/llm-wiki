@@ -143,10 +143,43 @@ fn split_run(run: &str, tokens: &mut Vec<String>) {
 // FTS5 availability
 // ---------------------------------------------------------------------------
 
-/// Whether this SQLite build can host FTS5 virtual tables: probed with a
-/// `CREATE VIRTUAL TABLE … USING fts5` attempt in the connection-local temp
-/// database (never guesses from version strings).
+/// Set once the probe has succeeded in THIS process.
+///
+/// The probe is two schema statements (`CREATE VIRTUAL TABLE` + `DROP`) in the
+/// temp database — measured at ~160 µs per call — and the search path runs it
+/// on every query while holding the connection. The answer cannot change
+/// within a process: FTS5 is a compile-time option of the linked SQLite. So
+/// one success is enough.
+///
+/// Failures are deliberately NOT cached: a transient failure (temp store full,
+/// for instance) must not disable search for the lifetime of a long-running
+/// server, and the fail-closed `FTS5_UNAVAILABLE` diagnostic stays honest.
+static FTS5_CONFIRMED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Counts real probes (tests only): proves the cache actually skips the DDL.
+#[cfg(test)]
+static PROBE_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether this SQLite build can host FTS5 virtual tables (never guessed from
+/// version strings). The first successful probe in the process is cached; see
+/// [`FTS5_CONFIRMED`]. Use [`probe_fts5_uncached`] when a fresh answer matters.
 pub fn probe_fts5(conn: &Connection) -> bool {
+    if FTS5_CONFIRMED.get().is_some() {
+        return true;
+    }
+    let available = probe_fts5_uncached(conn);
+    if available {
+        let _ = FTS5_CONFIRMED.set(());
+    }
+    available
+}
+
+/// The real probe: a `CREATE VIRTUAL TABLE … USING fts5` attempt in the
+/// connection-local temp database, dropped again on success. Public so tests
+/// and diagnostics can force a fresh check.
+pub fn probe_fts5_uncached(conn: &Connection) -> bool {
+    #[cfg(test)]
+    PROBE_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let created = conn.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS temp.llm_wiki_fts5_probe USING fts5(text)",
     );
@@ -768,6 +801,7 @@ mod tests {
     use crate::builds::{start_build, BuildDraft};
     use crate::connection::open_in_memory;
     use crate::state::get_active_build_id;
+    use std::sync::atomic::Ordering;
 
     use super::activate_build_with_search_index as _activate;
 
@@ -811,6 +845,27 @@ mod tests {
             }
             terms.join(" OR ")
         }
+    }
+
+    #[test]
+    fn probe_is_cached_after_the_first_success() {
+        let conn = open_in_memory().unwrap();
+        assert!(probe_fts5(&conn), "bundled SQLite ships FTS5");
+
+        let runs_after_first = PROBE_RUNS.load(Ordering::SeqCst);
+        assert!(probe_fts5(&conn));
+        assert_eq!(
+            PROBE_RUNS.load(Ordering::SeqCst),
+            runs_after_first,
+            "a confirmed process must not re-run the DDL probe"
+        );
+
+        // The uncached entry point still really probes (diagnostics/tests).
+        assert!(probe_fts5_uncached(&conn));
+        assert!(
+            PROBE_RUNS.load(Ordering::SeqCst) > runs_after_first,
+            "probe_fts5_uncached must always probe"
+        );
     }
 
     #[test]

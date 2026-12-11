@@ -28,6 +28,38 @@ console.log(answer.answer, answer.citations.length, answer.insight_id);
 const prior = await wiki.insights(10);
 ```
 
+## Build jobs (idempotent)
+
+`POST /v1/build` returns one of TWO shapes, and `build()` types both:
+
+```ts
+import type { BuildAccepted, BuildReplay } from "@llm-wiki/sdk";
+
+// first call → 202, a fresh job
+const accepted = await wiki.build("default", "nightly-build-1");
+// { protocol_version, request_id, job_id, status: "queued" }
+
+// same key → 200, the SAME job replayed
+const again = await wiki.build("default", "nightly-build-1");
+// { protocol_version, request_id, job_id, replayed: true, job: JobRecord }
+
+// `job_id` exists on both, so this is always safe:
+const job = await wiki.job(again.job_id);
+
+// `status` exists only on the accept shape: a replay may already be terminal,
+// so the live state is `job.status` (read `again.job.status`).
+if ("replayed" in again) {
+  console.log(again.job.status); // "COMPLETED" | "FAILED" | ...
+} else {
+  console.log(again.status); // "queued"
+}
+```
+
+One build at a time; a busy slot returns `409 build_already_running` (with a
+queue cap of `429 job_queue_full`). A job that loses the slot race is
+`CANCELLED` and releases its key, so retrying with the same key starts a
+fresh build rather than replaying the cancelled one.
+
 ## Embedding backfill (additive, 0014)
 
 `POST /v1/embed` and its async counterpart `POST /v1/embed/jobs` are an
@@ -56,7 +88,8 @@ keeps working.
 ## Contract guarantees
 
 - Responses carry `protocol_version` — the SDK rejects a mismatching major
-  version instead of guessing.
+  version instead of guessing. (`/v1/build` only started sending it in SDK
+  1.1; older servers are still accepted, the guard simply cannot apply.)
 - Errors throw `LlmWikiApiError` with the server's stable `code` and the
   `request_id` for support.
 - One client = one server = one workspace (isolation is deployment-level:

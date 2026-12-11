@@ -44,6 +44,63 @@ function recordingFetch(responses) {
   return { fetchImpl, calls };
 }
 
+/**
+ * The build contract has TWO response shapes (PRD §30): a `202` accept and a
+ * `200` replay for the same Idempotency-Key. The replay repeats `job_id` at
+ * the top level — without it, `ack.job_id` was `undefined` and a retrying
+ * caller could not follow the job it had already started.
+ */
+test("build returns a usable job_id for both the accept and the replay shape", async () => {
+  const job = {
+    job_id: "job-7",
+    kind: "build",
+    status: "COMPLETED",
+    phase: null,
+    build_id: "bld_7",
+    failure_code: null,
+    retryable: false,
+    error: null,
+    created_at: "2026-01-01T00:00:00Z",
+    started_at: "2026-01-01T00:00:01Z",
+    finished_at: "2026-01-01T00:05:00Z",
+  };
+  const { fetchImpl, calls } = recordingFetch([
+    {
+      status: 202,
+      body: { protocol_version: 1, request_id: "req-a", job_id: "job-7", status: "queued" },
+    },
+    {
+      status: 200,
+      body: { protocol_version: 1, request_id: "req-b", job_id: "job-7", replayed: true, job },
+    },
+  ]);
+  const wiki = new LlmWikiClient({ baseUrl: BASE, fetch: fetchImpl });
+
+  const accepted = await wiki.build("default", "idem-7");
+  assert.deepEqual(accepted, {
+    protocol_version: 1,
+    request_id: "req-a",
+    job_id: "job-7",
+    status: "queued",
+  });
+
+  const replayed = await wiki.build("default", "idem-7");
+  assert.equal(replayed.job_id, "job-7", "the retry still names the job");
+  assert.equal(replayed.replayed, true);
+  assert.equal(replayed.job.status, "COMPLETED", "the live record is authoritative");
+  assert.equal(replayed.request_id, "req-b", "a replay is traceable too");
+  assert.equal(
+    replayed.status,
+    undefined,
+    "no top-level status on a replay: it may already be terminal",
+  );
+
+  assert.deepEqual(calls[0].body, { source_id: "default" });
+  assert.equal(calls[0].url, `${BASE}/v1/build`);
+  assert.equal(calls[0].headers["idempotency-key"], "idem-7");
+  assert.equal(calls[1].headers["idempotency-key"], "idem-7");
+});
+
 test("startEmbedJob POSTs to /v1/embed/jobs with model, batch and the idempotency key", async () => {
   const { fetchImpl, calls } = recordingFetch([
     { status: 202, body: { job_id: "job-1", status: "queued" } },

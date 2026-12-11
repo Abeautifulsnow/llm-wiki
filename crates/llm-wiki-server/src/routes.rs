@@ -23,8 +23,8 @@ use llm_wiki_llm::LlmProvider;
 use llm_wiki_search::fusion::{self, Evidence};
 use llm_wiki_search::{rerank_search_hits, FullTextSearch, SqliteFullTextSearch};
 use llm_wiki_storage::{
-    count_jobs_by_status, count_sources, finish_job, get_active_build_id,
-    get_job as storage_get_job, get_job_by_idempotency_key, insert_job, insight_exists,
+    cancel_superseded_job, count_jobs_by_status, count_sources, finish_job, get_active_build_id,
+    get_job as storage_get_job, get_job_by_idempotency_key, insert_job_idempotent, insight_exists,
     latest_build, list_insights_paged, list_jobs as storage_list_jobs, load_generation_page_view,
     load_generation_pages, open, FAILURE_CANCELLED, JOB_STATUSES,
 };
@@ -83,6 +83,9 @@ fn job_json(record: &llm_wiki_storage::ServerJobRecord) -> serde_json::Value {
             .progress_json
             .as_deref()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok()),
+        // The request that CREATED the job — not the id of whichever request
+        // reads the row now. Null for rows written before this field existed.
+        "request_id": record.request_id,
         "created_at": record.created_at,
         "started_at": record.started_at,
         "finished_at": record.finished_at,
@@ -190,18 +193,113 @@ pub struct BuildRequest {
 async fn replay_idempotent(
     state: &SharedState,
     key: Option<String>,
+    request_id: &RequestId,
 ) -> Result<Option<Response>, ApiError> {
     let Some(key) = key else {
         return Ok(None);
     };
     let existing = db(state, move |conn| get_job_by_idempotency_key(conn, &key)).await?;
-    Ok(existing.map(|record| {
-        (
-            StatusCode::OK,
-            Json(json!({"job": job_json(&record), "replayed": true})),
-        )
-            .into_response()
-    }))
+    Ok(existing.map(|record| replay_response(&record, request_id)))
+}
+
+/// `200` body for an idempotent replay: the full job plus `replayed: true`.
+///
+/// `job_id` is repeated at the TOP level so a client holding only the accept
+/// shape (`202 {"job_id","status":"queued"}`) can still follow the job —
+/// without it, the SDK read `ack.job_id` as `undefined` on every retry.
+/// `status` is deliberately NOT repeated: a replayed job may already be
+/// terminal, and a top-level `"queued"` would be a lie.
+fn replay_response(record: &llm_wiki_storage::ServerJobRecord, request_id: &RequestId) -> Response {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": request_id.0.as_str(),
+            "job_id": record.job_id.as_str(),
+            "job": job_json(record),
+            "replayed": true,
+        })),
+    )
+        .into_response()
+}
+
+/// The client's `Idempotency-Key` header, normalized (trimmed, non-empty).
+fn idempotency_key(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// The accept path's insert payload: a QUEUED job row for `kind`.
+fn queued_record(
+    job_id: JobId,
+    kind: &str,
+    idempotency_key: Option<String>,
+    request_id: &RequestId,
+) -> llm_wiki_storage::ServerJobRecord {
+    llm_wiki_storage::ServerJobRecord {
+        job_id,
+        kind: kind.into(),
+        status: "QUEUED".into(),
+        phase: None,
+        build_id: None,
+        failure_code: None,
+        retryable: false,
+        error: None,
+        request_id: Some(request_id.0.as_str().to_owned()),
+        idempotency_key,
+        progress_json: None,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        started_at: None,
+        finished_at: None,
+    }
+}
+
+/// Inserts the queued row, or replays the job that already owns the key.
+///
+/// One storage statement (see `insert_job_idempotent`): a concurrent retry can
+/// no longer pass the pre-check and then die on the unique index.
+async fn insert_or_replay(
+    state: &SharedState,
+    record: llm_wiki_storage::ServerJobRecord,
+    request_id: &RequestId,
+) -> Result<Option<Response>, ApiError> {
+    let existing = db(state, move |conn| insert_job_idempotent(conn, &record)).await?;
+    Ok(existing.map(|record| replay_response(&record, request_id)))
+}
+
+/// Terminalizes a job that lost the slot race AND releases its idempotency key.
+///
+/// Keeping the key would make the 409's "retry with the same key" hint replay a
+/// CANCELLED job forever instead of starting the build the client asked for.
+async fn release_superseded(
+    state: &SharedState,
+    job_id: &JobId,
+    reason: &'static str,
+) -> Result<(), ApiError> {
+    let superseded = job_id.clone();
+    db(state, move |conn| {
+        cancel_superseded_job(conn, &superseded, reason)
+    })
+    .await?;
+    Ok(())
+}
+
+/// The `202` accept body (same shape for build and embed jobs).
+fn accepted_response(job_id: &JobId, request_id: &RequestId) -> Response {
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": request_id.0.as_str(),
+            "job_id": job_id.as_str(),
+            "status": "queued",
+        })),
+    )
+        .into_response()
 }
 
 /// Admission control before a job id is consumed: provider configured, queue
@@ -229,13 +327,64 @@ async fn ensure_build_admission(state: &SharedState) -> Result<Arc<dyn LlmProvid
     Ok(provider)
 }
 
+/// [`ensure_build_admission`], but a key that already maps to the job holding
+/// the slot replays instead of 409-ing the retry on its own in-flight work.
+///
+/// The row is inserted before the slot is claimed, so by the time a concurrent
+/// retry observes a busy slot, the winner's row is already visible.
+async fn admit_build_job(
+    state: &SharedState,
+    idempotency_key: &Option<String>,
+    request_id: &RequestId,
+) -> Result<Result<Arc<dyn LlmProvider>, Response>, ApiError> {
+    let failure = match ensure_build_admission(state).await {
+        Ok(provider) => return Ok(Ok(provider)),
+        Err(failure) => failure,
+    };
+    if idempotency_key.is_some() {
+        if let Some(replayed) =
+            replay_idempotent(state, idempotency_key.clone(), request_id).await?
+        {
+            return Ok(Err(replayed));
+        }
+    }
+    Err(failure)
+}
+
+/// Queue-cap admission for an embed job, with the same "the key may own the
+/// full queue" replay rule as `build`.
+async fn admit_embed_job(
+    state: &SharedState,
+    idempotency_key: &Option<String>,
+    request_id: &RequestId,
+) -> Result<Option<Response>, ApiError> {
+    let queued = db(state, |conn| count_jobs_by_status(conn, &["QUEUED"]))
+        .await?
+        .remove("QUEUED")
+        .unwrap_or(0);
+    let cap = state.config().server.max_queued_jobs;
+    if queued < cap {
+        return Ok(None);
+    }
+    if idempotency_key.is_some() {
+        if let Some(replayed) =
+            replay_idempotent(state, idempotency_key.clone(), request_id).await?
+        {
+            return Ok(Some(replayed));
+        }
+    }
+    Err(ApiError::queue_full(cap))
+}
+
 /// `POST /v1/build`: queue a build job. Honors `Idempotency-Key`, the job
 /// queue cap and the single-slot build lock.
 ///
-/// Length note: ~55 lines — thin orchestration over parse/admission helpers;
-/// the tail is the accept path (insert row → claim slot → spawn).
+/// Length note: linear transport — parse → replay → admission → insert-or-replay
+/// → claim → spawn, each step a helper above; no nesting beyond the two
+/// conflict branches.
 pub async fn build(
     State(state): State<SharedState>,
+    Extension(request_id): Extension<RequestId>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
@@ -253,74 +402,58 @@ pub async fn build(
         }
     }
 
-    let idempotency_key = headers
-        .get("idempotency-key")
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    if let Some(replayed) = replay_idempotent(&state, idempotency_key.clone()).await? {
+    let idempotency_key = idempotency_key(&headers);
+    if let Some(replayed) = replay_idempotent(&state, idempotency_key.clone(), &request_id).await? {
+        return Ok(replayed);
+    }
+    // Admission can fail BECAUSE OF the job this key already maps to: the row
+    // is inserted before the slot is claimed, so a concurrent retry sees the
+    // slot busy while its own row is already visible.
+    let provider = match admit_build_job(&state, &idempotency_key, &request_id).await? {
+        Ok(provider) => provider,
+        Err(replayed) => return Ok(replayed),
+    };
+
+    let job_id = JobId::generate();
+    let record = queued_record(job_id.clone(), "build", idempotency_key, &request_id);
+    if let Some(replayed) = insert_or_replay(&state, record, &request_id).await? {
         return Ok(replayed);
     }
 
-    let provider = ensure_build_admission(&state).await?;
-
-    let job_id = JobId::generate();
-    let record = llm_wiki_storage::ServerJobRecord {
-        job_id: job_id.clone(),
-        kind: "build".into(),
-        status: "QUEUED".into(),
-        phase: None,
-        build_id: None,
-        failure_code: None,
-        retryable: false,
-        error: None,
-        request_id: None,
-        idempotency_key,
-        progress_json: None,
-        created_at: chrono::Utc::now().to_rfc3339(),
-        started_at: None,
-        finished_at: None,
-    };
-    db(&state, move |conn| insert_job(conn, &record)).await?;
-
     let cancel = CancelFlag::new();
-    if !state
+    let claimed = state
         .0
         .jobs
         .start(ActiveJob {
             job_id: job_id.clone(),
             cancel: cancel.clone(),
         })
-        .await
-    {
-        // A build started between the check and the claim: drop the queued
-        // row back out and report the conflict.
-        let cancel_job_id = job_id.clone();
-        db(&state, move |conn| {
-            finish_job(
-                conn,
-                &cancel_job_id,
-                "CANCELLED",
-                Some(FAILURE_CANCELLED),
-                true,
-                Some("superseded by a concurrently started build"),
-            )
-        })
+        .await;
+    if !claimed {
+        // A build started between the check and the claim: terminalize the row,
+        // release its key, and report who holds the slot.
+        let running = state.0.jobs.running().await;
+        release_superseded(
+            &state,
+            &job_id,
+            "superseded by a concurrently started build",
+        )
         .await?;
-        return Err(ApiError::conflict(
-            "build_already_running",
-            "another build started concurrently; retry with the same idempotency key",
-        ));
+        return Err(match running {
+            Some(running) => ApiError::conflict(
+                "build_already_running",
+                format!("build job {running} is already running; one build at a time"),
+            ),
+            None => ApiError::conflict(
+                "build_already_running",
+                "another build started concurrently; retry with the same idempotency key",
+            ),
+        });
     }
 
     spawn_build_job(state.clone(), job_id.clone(), cancel, provider);
     tracing::info!(job = %job_id, "build job queued");
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({"job_id": job_id.as_str(), "status": "queued"})),
-    )
-        .into_response())
+    Ok(accepted_response(&job_id, &request_id))
 }
 
 /// `GET /v1/jobs/{job_id}`.
@@ -1309,11 +1442,11 @@ pub struct EmbedJobRequest {
 /// `embed:{generation}:{model}:{key}` so a replay resolves to the SAME job
 /// while a new generation or model starts a fresh one.
 ///
-/// Length note: ~100 lines — thin transport (resolve model → admission →
-/// idempotency → insert → claim slot → spawn), mirroring `build`; no nesting
-/// beyond the claim/conflict branches.
+/// Length note: linear transport (resolve model → admission → idempotency →
+/// insert-or-replay → claim → spawn), mirroring `build`; each step is a helper.
 pub async fn embed_job(
     State(state): State<SharedState>,
+    Extension(request_id): Extension<RequestId>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
@@ -1330,30 +1463,15 @@ pub async fn embed_job(
         .await?
         .ok_or_else(ApiError::nothing_published)?;
 
-    let client_key = headers
-        .get("idempotency-key")
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
     // The key scopes to (generation, model): a replay must not resolve to a
     // job over a different vector space.
     let idempotency_key =
-        client_key.map(|key| format!("embed:{}:{model}:{key}", generation.as_str()));
-    // Replay BEFORE the queue cap (same order as `build`): a client retrying
-    // with the same key must get its original job back even when the queue is
-    // full, never a 429 for work that was already accepted.
-    if let Some(replayed) = replay_idempotent(&state, idempotency_key.clone()).await? {
+        idempotency_key(&headers).map(|key| format!("embed:{}:{model}:{key}", generation.as_str()));
+    if let Some(replayed) = replay_idempotent(&state, idempotency_key.clone(), &request_id).await? {
         return Ok(replayed);
     }
-
-    let queued = db(&state, |conn| count_jobs_by_status(conn, &["QUEUED"]))
-        .await?
-        .remove("QUEUED")
-        .unwrap_or(0);
-    let cap = state.config().server.max_queued_jobs;
-    if queued >= cap {
-        return Err(ApiError::queue_full(cap));
+    if let Some(replayed) = admit_embed_job(&state, &idempotency_key, &request_id).await? {
+        return Ok(replayed);
     }
 
     let batch = request
@@ -1362,47 +1480,28 @@ pub async fn embed_job(
         .clamp(1, 64);
 
     let job_id = JobId::generate();
-    let record = llm_wiki_storage::ServerJobRecord {
-        job_id: job_id.clone(),
-        kind: "embed".into(),
-        status: "QUEUED".into(),
-        phase: None,
-        build_id: None,
-        failure_code: None,
-        retryable: false,
-        error: None,
-        request_id: None,
-        idempotency_key,
-        progress_json: None,
-        created_at: chrono::Utc::now().to_rfc3339(),
-        started_at: None,
-        finished_at: None,
-    };
-    db(&state, move |conn| insert_job(conn, &record)).await?;
+    let record = queued_record(job_id.clone(), "embed", idempotency_key, &request_id);
+    if let Some(replayed) = insert_or_replay(&state, record, &request_id).await? {
+        return Ok(replayed);
+    }
 
     let cancel = CancelFlag::new();
-    if !state
+    let claimed = state
         .0
         .embed_jobs
         .start(ActiveJob {
             job_id: job_id.clone(),
             cancel: cancel.clone(),
         })
-        .await
-    {
+        .await;
+    if !claimed {
         // An embed job claimed the slot between the check and the claim:
-        // drop the queued row back out and report the conflict.
-        let superseded = job_id.clone();
-        db(&state, move |conn| {
-            finish_job(
-                conn,
-                &superseded,
-                "CANCELLED",
-                Some(FAILURE_CANCELLED),
-                true,
-                Some("superseded by a concurrently started embed job"),
-            )
-        })
+        // terminalize the row and release its key (same reason as `build`).
+        release_superseded(
+            &state,
+            &job_id,
+            "superseded by a concurrently started embed job",
+        )
         .await?;
         return Err(ApiError::conflict(
             "embed_already_running",
@@ -1419,9 +1518,72 @@ pub async fn embed_job(
         batch,
     );
     tracing::info!(job = %job_id, "embed job queued");
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({"job_id": job_id.as_str(), "status": "queued"})),
-    )
-        .into_response())
+    Ok(accepted_response(&job_id, &request_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use llm_wiki_llm::FakeLlmProvider;
+
+    /// A retry that arrives while the slot is held by *its own* job must replay
+    /// (200), not 409. The route's first replay check would normally
+    /// short-circuit, so this pins the admission-side re-check directly.
+    #[tokio::test]
+    async fn admission_conflict_replays_the_key_that_owns_the_slot() {
+        let workspace = std::env::temp_dir().join(format!(
+            "llm-wiki-admission-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(workspace.join(".llm-wiki")).unwrap();
+        let provider: Arc<dyn LlmProvider> =
+            Arc::new(FakeLlmProvider::fixed("fake-model", "not json"));
+        let state = SharedState::new(
+            workspace,
+            llm_wiki_core::config::Config::default(),
+            Some(provider),
+        );
+
+        // The key's own job is QUEUED and holds the build slot.
+        let request_id = RequestId(Arc::new("req_admission_replay".into()));
+        let job_id = JobId::generate();
+        let conn = open(&state.db_path()).unwrap();
+        let record = queued_record(
+            job_id.clone(),
+            "build",
+            Some("own-slot".into()),
+            &request_id,
+        );
+        llm_wiki_storage::insert_job(&conn, &record).unwrap();
+        let cancel = CancelFlag::new();
+        assert!(
+            state
+                .0
+                .jobs
+                .start(ActiveJob {
+                    job_id: job_id.clone(),
+                    cancel,
+                })
+                .await
+        );
+
+        let decision = admit_build_job(&state, &Some("own-slot".into()), &request_id)
+            .await
+            .expect("admission returns a decision");
+
+        let response = match decision {
+            Err(replayed) => replayed,
+            Ok(_) => panic!("must replay the key's own job, not admit a second build"),
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["replayed"], true);
+        assert_eq!(payload["job_id"].as_str(), Some(job_id.as_str()));
+
+        state.0.jobs.take(&job_id).await;
+    }
 }

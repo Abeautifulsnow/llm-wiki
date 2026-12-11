@@ -118,14 +118,28 @@ workspace needs a rebuild to pick up the current pipeline. Set
 
 Request: `{"source_id": "default"}` (only the configured root; header
 `Idempotency-Key` recommended). Response `202`:
-`{"job_id": "job_…", "status": "queued"}`. Same key → the SAME job with
-`{"replayed": true}`. One build at a time; queue cap applies.
+`{"protocol_version", "request_id", "job_id": "job_…", "status": "queued"}`.
+
+Same key → `200` with the SAME job, replayed:
+`{"protocol_version", "request_id", "job_id": "job_…", "replayed": true,
+"job": {…}}`. The top-level `job_id`
+is repeated so a client holding only the accept shape can still follow the
+job; there is deliberately no top-level `status`, because a replayed job may
+already be terminal — read `job.status` for its live state. Concurrent
+requests with one key settle on one job (one `202`, one `200`). One build at
+a time; queue cap applies.
+
+Because the row is inserted before the slot is claimed, a replay can briefly
+see `job.status: "QUEUED"` for a job that is then superseded by a concurrently
+started build: it becomes `CANCELLED` and its idempotency key is released, so
+retrying with the same key starts a fresh build.
 
 ### GET /v1/jobs, GET /v1/jobs/{id}, POST /v1/jobs/{id}/cancel
 
 Job records mirror the §31 state machine (`QUEUED → RUNNING → COMPLETED |
 FAILED | CANCELLED | INTERRUPTED | REPLAN_REQUIRED`) with the live `phase`,
-`failure_code`, `retryable`.
+`failure_code`, `retryable`, and the `request_id` of the request that created
+the job (null on rows written before the field existed).
 
 The `phase` vocabulary is **additive**: `SCANNING`, `PARSING`, `ANALYZING`,
 `PLANNING`, `COMPILING`, `AGGREGATING` (added in V0.6), `INDEXING`. Clients
@@ -212,7 +226,8 @@ zero requests when fully covered. Request: `{"model"?, "batch"?}`. Response:
 The async, persistent, cancellable counterpart of `POST /v1/embed` (which
 stays synchronous; the frozen V1 contract is unchanged). Request:
 `{"model"?, "batch"?}` plus the `Idempotency-Key` header. Response:
-`202 {"job_id", "status": "queued"}` — progress and cancellation ride the
+`202 {"protocol_version", "request_id", "job_id", "status": "queued"}` —
+progress and cancellation ride the
 generic `/v1/jobs` surface: the job row carries `kind: "embed"` and a
 `progress` object `{"total", "covered_before", "embedded"}` while RUNNING.
 One embed job at a time (`409 embed_already_running`); submit with nothing
