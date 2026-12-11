@@ -126,10 +126,17 @@ impl OpenAiCompatibleProvider {
             "max_tokens": 8,
         });
         let response = self.send("chat/completions", body).await?;
-        let payload: serde_json::Value = response
-            .json()
+        let raw = response
+            .text()
             .await
-            .map_err(|e| LlmError::InvalidResponse(format!("body is not JSON: {e}")))?;
+            .map_err(|e| LlmError::InvalidResponse(format!("cannot read probe body: {e}")))?;
+        let payload: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            let snippet: String = raw.chars().take(200).collect();
+            LlmError::InvalidResponse(format!(
+                "probe body is not JSON ({e}); {} bytes, begins: {snippet:?}",
+                raw.len()
+            ))
+        })?;
         if payload
             .get("choices")
             .and_then(|choices| choices.get(0))
@@ -164,10 +171,22 @@ impl OpenAiCompatibleProvider {
     }
 }
 
-/// Writes the thinking controls into the request body (Ark/Doubao spelling
-/// for the on/off switch — probe-verified against the T1 gateway;
-/// OpenAI-style `reasoning_effort` for the effort knob). Returns whether any
-/// parameter was applied.
+/// Writes the thinking controls into the request body.
+///
+/// Providers spell the on/off switch differently, and an UNKNOWN field is
+/// usually ignored (2xx) rather than rejected — so a single spelling fails
+/// SILENTLY on the wrong family of endpoints:
+///
+/// - Ark/Doubao + most OpenAI-compatible gateways: `thinking: {"type": ...}`
+///   (probe-verified against the T1 gateway);
+/// - Qwen3 / vLLM served chat templates: `chat_template_kwargs:
+///   {"enable_thinking": bool}`. Probe-verified against Qwen3.5-4B: the
+///   `thinking` field is ignored there, and a thinking model that exhausts its
+///   budget answers with `content: null`.
+///
+/// Both spellings go out together: each provider honours the one it knows and
+/// ignores the other. OpenAI-style `reasoning_effort` carries the effort knob.
+/// Returns whether any parameter was applied.
 fn apply_thinking_params(
     body: &mut serde_json::Value,
     mode: ThinkingMode,
@@ -178,10 +197,12 @@ fn apply_thinking_params(
         ThinkingMode::Auto => {}
         ThinkingMode::On => {
             body["thinking"] = json!({ "type": "enabled" });
+            body["chat_template_kwargs"] = json!({ "enable_thinking": true });
             applied = true;
         }
         ThinkingMode::Off => {
             body["thinking"] = json!({ "type": "disabled" });
+            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
             applied = true;
         }
     }
@@ -196,6 +217,7 @@ fn apply_thinking_params(
 fn strip_thinking_params(body: &mut serde_json::Value) {
     if let Some(obj) = body.as_object_mut() {
         obj.remove("thinking");
+        obj.remove("chat_template_kwargs");
         obj.remove("reasoning_effort");
     }
 }
@@ -237,31 +259,66 @@ impl LlmProvider for OpenAiCompatibleProvider {
             apply_thinking_params(&mut body, self.thinking, self.thinking_effort.as_deref())
         };
 
-        // Fault-tolerant thinking controls (T1): providers implement them
-        // differently or not at all. A rejection of the PARAMETIZED request
-        // downgrades the provider for the rest of the build and retries the
-        // identical request WITHOUT the params — never an error on the user's
-        // behalf, always a warning in the log.
-        let response = match self.send("chat/completions", body.clone()).await {
-            Err(LlmError::Api { code, message })
-                if params_applied
-                    && (400..500).contains(&code)
-                    && !self.thinking_downgraded.swap(true, Ordering::SeqCst) =>
-            {
-                tracing::warn!(
-                    code = code,
-                    "provider rejected the thinking parameters (llm.thinking/llm.thinking_effort);                      continuing the rest of this build WITHOUT them (set llm.thinking = \"auto\" to silence)"
-                );
-                let _ = message;
-                strip_thinking_params(&mut body);
-                self.send("chat/completions", body).await?
+        // Bounded retry for an EMPTY 200 body. Free / rate-limited endpoints
+        // answer `200 OK` with a blank payload instead of a 429, and the
+        // status-based backoff in the transport never sees it — without this
+        // one upstream hiccup kills a whole build (observed against an
+        // OpenRouter `:free` model: 649 bytes of pure whitespace).
+        const EMPTY_BODY_RETRIES: u32 = 3;
+        let mut empty_attempts = 0u32;
+        let payload: serde_json::Value = loop {
+            // Fault-tolerant thinking controls (T1): providers implement them
+            // differently or not at all. A rejection of the PARAMETIZED
+            // request downgrades the provider for the rest of the build and
+            // retries the identical request WITHOUT the params — never an
+            // error on the user's behalf, always a warning in the log.
+            let response = match self.send("chat/completions", body.clone()).await {
+                Err(LlmError::Api { code, message })
+                    if params_applied
+                        && (400..500).contains(&code)
+                        && !self.thinking_downgraded.swap(true, Ordering::SeqCst) =>
+                {
+                    tracing::warn!(
+                        code = code,
+                        "provider rejected the thinking parameters (llm.thinking/llm.thinking_effort); continuing the rest of this build WITHOUT them (set llm.thinking = \"auto\" to silence)"
+                    );
+                    let _ = message;
+                    strip_thinking_params(&mut body);
+                    self.send("chat/completions", body.clone()).await?
+                }
+                other => other?,
+            };
+            // Read the body as TEXT first: `response.json()` collapses every
+            // failure into "error decoding response body", which hides the
+            // one thing that matters when a gateway answers with an HTML
+            // error page, an empty body or a truncated/proxied payload.
+            let raw = response
+                .text()
+                .await
+                .map_err(|e| LlmError::InvalidResponse(format!("cannot read response body: {e}")))?;
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(value) => break value,
+                Err(err) => {
+                    if raw.trim().is_empty() && empty_attempts < EMPTY_BODY_RETRIES {
+                        empty_attempts += 1;
+                        let backoff_ms = 1_500 * u64::from(empty_attempts);
+                        tracing::warn!(
+                            attempt = empty_attempts,
+                            backoff_ms,
+                            "upstream answered 200 with an empty body; retrying (free/rate-limited \
+                             endpoints do this instead of returning 429)"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    }
+                    let snippet: String = raw.chars().take(300).collect();
+                    return Err(LlmError::InvalidResponse(format!(
+                        "body is not JSON ({err}); {} bytes, begins: {snippet:?}",
+                        raw.len()
+                    )));
+                }
             }
-            other => other?,
         };
-        let payload: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| LlmError::InvalidResponse(format!("body is not JSON: {e}")))?;
 
         let choice = payload
             .get("choices")
@@ -329,14 +386,19 @@ mod tests {
             Some("low")
         ));
         assert_eq!(body["thinking"]["type"], "disabled");
+        // Qwen3 / vLLM spelling ships alongside the Ark one: a provider that
+        // ignores `thinking` must still see the switch.
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
         assert_eq!(body["reasoning_effort"], "low");
         strip_thinking_params(&mut body);
         assert!(body.get("thinking").is_none());
+        assert!(body.get("chat_template_kwargs").is_none());
         assert!(body.get("reasoning_effort").is_none());
 
         let mut body = json!({ "model": "m" });
         assert!(apply_thinking_params(&mut body, ThinkingMode::On, None));
         assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
     }
 
     /// Downgrade is permanent for the provider's lifetime: after the first
